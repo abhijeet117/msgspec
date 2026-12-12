@@ -7305,7 +7305,6 @@ msgspec_defstruct(PyObject *self, PyObject *args, PyObject *kwargs)
             &config_kwargs[12], &config_kwargs[13], &config_kwargs[14])
     )
         return NULL;
-    (void)config_kwargs;
 
     MsgspecState *mod = msgspec_get_state(self);
 
@@ -7330,9 +7329,6 @@ msgspec_defstruct(PyObject *self, PyObject *args, PyObject *kwargs)
         }
         if (PyDict_SetItemString(namespace, "__module__", module) < 0) goto cleanup;
     }
-    else if (structmeta_infer_module(namespace, &inferred_module, &caller_globals) < 0) {
-        goto cleanup;
-    }
 
     /* Handle bases */
     if (bases == NULL || bases == Py_None) {
@@ -7344,6 +7340,15 @@ msgspec_defstruct(PyObject *self, PyObject *args, PyObject *kwargs)
     }
     else if (!PyTuple_CheckExact(bases)) {
         PyErr_SetString(PyExc_TypeError, "bases must be a tuple or None");
+        goto cleanup;
+    }
+
+    PyTypeObject *metatype = structmeta_calculate_metaclass(&StructMetaType, bases);
+    if (metatype == NULL) goto cleanup;
+
+    /* Infer the module before entering a Python metaclass hook. */
+    if (metatype != &StructMetaType && (module == NULL || module == Py_None) &&
+        structmeta_infer_module(namespace, &inferred_module, &caller_globals) < 0) {
         goto cleanup;
     }
 
@@ -7388,20 +7393,24 @@ msgspec_defstruct(PyObject *self, PyObject *args, PyObject *kwargs)
     }
     if (PyDict_SetItemString(namespace, "__annotations__", annotations) < 0) goto cleanup;
 
-    /* Create the class by calling the metaclass, exactly as evaluating a
-     * `class` statement would. This runs the metaclass's `__new__` and
-     * `__init__` hooks once each, at the same point they run for an equivalent
-     * class definition, so a metaclass that supplies or validates struct
-     * configuration behaves the same either way.
-     *
-     * The metaclass to call is the most derived among `StructMeta` and the
-     * metaclasses of `bases`. Calling `StructMeta` unconditionally would make
-     * type creation re-dispatch to that metaclass, running the struct
-     * machinery a second time on a namespace we've already injected
-     * `__slots__` into, which would fail the namespace check. */
-    PyTypeObject *metatype = structmeta_calculate_metaclass(&StructMetaType, bases);
-    if (metatype == NULL) goto cleanup;
+    if (metatype == &StructMetaType) {
+        int flags[12];
+        for (int i = 0; i < 12; i++) {
+            PyObject *value = config_kwargs[i + 3];
+            flags[i] = value == NULL ? OPT_UNSET : PyObject_IsTrue(value);
+            if (value != NULL && flags[i] < 0) goto cleanup;
+        }
+        /* kw_only defaults to false even on a keyword-only base. */
+        out = StructMeta_new_inner(
+            metatype, name, bases, namespace,
+            config_kwargs[0], config_kwargs[1], config_kwargs[2],
+            flags[0], flags[1], flags[2], flags[3], flags[4], flags[5] == OPT_TRUE,
+            flags[6], flags[7], flags[8], flags[9], flags[10], flags[11]
+        );
+        goto cleanup;
+    }
 
+    /* Forward the original options to the custom __new__ and __init__. */
     create_args = Py_BuildValue("(OOO)", name, bases, namespace);
     if (create_args == NULL) goto cleanup;
     create_kwargs = structmeta_config_kwargs(kwargs);

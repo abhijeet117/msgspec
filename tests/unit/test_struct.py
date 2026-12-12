@@ -2531,6 +2531,14 @@ class TestDefStruct:
         assert Static.__struct_config__.frozen is True
         assert Dynamic.__struct_config__.frozen == Static.__struct_config__.frozen
 
+    def test_defstruct_config_flag_bool_error(self):
+        class Flag:
+            def __bool__(self):
+                raise ValueError("invalid flag")
+
+        with pytest.raises(ValueError, match="invalid flag"):
+            defstruct("Dynamic", [], kw_only=Flag())
+
     def test_defstruct_config_flag_omitted_applies_metaclass_default(self):
         class CustomMeta(msgspec.StructMeta):
             def __new__(mcls, name, bases, namespace, **kwargs):
