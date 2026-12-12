@@ -2776,6 +2776,41 @@ class TestDefStruct:
             assert Test.cv == 1
             assert "__msgspec_defstruct_globals__" not in Test.__dict__
 
+    def test_defstruct_caller_globals_name_collision(self):
+        key = "__msgspec_defstruct_globals__"
+        Dynamic = defstruct("Dynamic", [key])
+        assert getattr(Dynamic(1), key) == 1
+
+        class Static(Struct):
+            __msgspec_defstruct_globals__ = 2
+
+        assert Static.__msgspec_defstruct_globals__ == 2
+
+    def test_defstruct_nested_metaclass_copies_namespace(self):
+        class Meta(msgspec.StructMeta):
+            def __new__(mcls, name, bases, namespace):
+                if name == "Outer":
+                    assert set(namespace) == {"__module__", "__annotations__", "cv"}
+                    inner = defstruct("Inner", [("cv", "ClassVar[int]", 2)])
+                    assert inner.__struct_fields__ == ("cv",)
+                    with pytest.raises(ValueError, match="nested failure"):
+                        defstruct("Rejected", [], bases=bases)
+                elif name == "Rejected":
+                    raise ValueError("nested failure")
+                return super().__new__(mcls, name, bases, namespace.copy())
+
+        class Base(Struct, metaclass=Meta):
+            pass
+
+        scope = {"__name__": "_defstruct_outer", "Base": Base, "defstruct": defstruct}
+        exec(
+            "from typing import ClassVar\n"
+            "Outer = defstruct('Outer', [('cv', 'ClassVar[int]', 1)], bases=(Base,))",
+            scope,
+        )
+        assert scope["Outer"].__struct_fields__ == ()
+        assert scope["Outer"].cv == 1
+
     def test_defstruct_namespace(self):
         Test = defstruct(
             "Test", ["x", "y"], namespace={"add": lambda self: self.x + self.y}

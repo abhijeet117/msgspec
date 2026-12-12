@@ -494,7 +494,7 @@ typedef struct {
     PyObject *str___weakref__;
     PyObject *str___dict__;
     PyObject *str___msgspec_cached_hash__;
-    PyObject *str___msgspec_defstruct_globals__;
+    PyObject *defstruct_context_key;
     PyObject *str__value2member_map_;
     PyObject *str___msgspec_cache__;
     PyObject *str__value_;
@@ -5957,6 +5957,9 @@ typedef struct {
     Py_ssize_t n_trailing_defaults;
     /* Configuration values. All borrowed references. */
     PyObject *name;
+    PyObject *bases;
+    PyTypeObject *metatype;
+    PyObject *original_namespace;
     PyObject *temp_tag_field;
     PyObject *temp_tag;
     PyObject *rename;
@@ -5995,16 +5998,27 @@ structmeta_check_namespace(PyObject *namespace) {
  * resolved in, or NULL with an exception set. */
 static PyObject *
 structmeta_get_module_ns(MsgspecState *mod, StructMetaInfo *info) {
-    if (mod != NULL) {
-        PyObject *globals = PyDict_GetItemWithError(
-            info->namespace, mod->str___msgspec_defstruct_globals__
-        );
-        if (globals != NULL) {
-            Py_INCREF(globals);
-            return globals;
-        }
-        else if (PyErr_Occurred()) {
-            return NULL;
+    PyObject *state = PyThreadState_GetDict();
+    if (state != NULL && mod != NULL) {
+        PyObject *ctx = NULL;
+        int found = PyDict_GetItemRef(state, mod->defstruct_context_key, &ctx);
+        if (found < 0) return NULL;
+        if (found) {
+            PyObject *meta, *name, *bases, *ns, *annotations, *globals;
+            if (!PyArg_UnpackTuple(ctx, "defstruct", 6, 6, &meta, &name, &bases,
+                                   &ns, &annotations, &globals)) {
+                Py_DECREF(ctx);
+                return NULL;
+            }
+            /* A metaclass may forward a shallow copy. An unrelated nested
+             * class may reuse the annotations, so check the other arguments. */
+            bool matches = ns == info->original_namespace ||
+                (meta == (PyObject *)info->metatype && name == info->name &&
+                 bases == info->bases &&
+                 annotations == PyDict_GetItemString(info->namespace, "__annotations__"));
+            if (matches) Py_INCREF(globals);
+            Py_DECREF(ctx);
+            if (matches) return globals;
         }
     }
 
@@ -6812,6 +6826,9 @@ StructMeta_new_inner(
         .nkwonly = 0,
         .n_trailing_defaults = 0,
         .name = name,
+        .bases = bases,
+        .metatype = type,
+        .original_namespace = namespace,
         .temp_tag_field = NULL,
         .temp_tag = NULL,
         .rename = NULL,
@@ -6904,18 +6921,6 @@ StructMeta_new_inner(
 
     /* Collect new fields and defaults */
     if (structmeta_collect_fields(&info, mod, arg_kw_only) < 0) goto cleanup;
-
-    if (mod != NULL) {
-        int contains = PyDict_Contains(
-            info.namespace, mod->str___msgspec_defstruct_globals__
-        );
-        if (contains < 0) goto cleanup;
-        if (
-            contains == 1 &&
-            PyDict_DelItem(info.namespace, mod->str___msgspec_defstruct_globals__) < 0
-        )
-            goto cleanup;
-    }
 
     /* Construct fields and defaults */
     if (structmeta_construct_fields(&info, mod) < 0) goto cleanup;
@@ -7142,12 +7147,11 @@ error:
  * `__new__` in Python, `type.__new__` would otherwise see that frame and
  * infer the metaclass's module rather than the caller's.
  *
- * The calling frame's globals are also recorded in the namespace for string
- * annotation resolution, then removed before the type is created.
- * Returns 0 on success, -1 with an exception set on error. */
+ * On successful inference, also return a new reference to the caller globals
+ * for resolving string annotations during the metaclass call. */
 static int
-structmeta_infer_module(PyObject *namespace, MsgspecState *mod) {
-    PyObject *module_key = NULL, *name_key = NULL, *globals, *module;
+structmeta_infer_module(PyObject *namespace, PyObject **caller_globals) {
+    PyObject *module_key = NULL, *name_key = NULL, *globals, *module = NULL;
     int contains, status = -1;
 
     module_key = PyUnicode_InternFromString("__module__");
@@ -7166,26 +7170,53 @@ structmeta_infer_module(PyObject *namespace, MsgspecState *mod) {
     }
     name_key = PyUnicode_InternFromString("__name__");
     if (name_key == NULL) goto done;
-    module = PyDict_GetItemWithError(globals, name_key);
-    if (module == NULL) {
-        status = PyErr_Occurred() ? -1 : 0;
-        goto done;
-    }
-    if (mod != NULL && PyDict_SetItem(
-            namespace, mod->str___msgspec_defstruct_globals__, globals
-        ) < 0)
-        goto done;
-    /* Hold a strong reference to the borrowed `__name__` while inserting */
-    Py_INCREF(module);
+    status = PyDict_GetItemRef(globals, name_key, &module);
+    if (status <= 0) goto done;
     status = PyDict_SetItem(namespace, module_key, module);
-    Py_DECREF(module);
+    if (status == 0) *caller_globals = Py_NewRef(globals);
 
 done:
+    Py_XDECREF(module);
     Py_XDECREF(module_key);
     Py_XDECREF(name_key);
     return status;
 }
 
+
+/* Keep the caller globals out of the user namespace. Nested calls must
+ * restore the enclosing context even when a metaclass raises. */
+static PyObject *
+defstruct_call_metaclass(
+    MsgspecState *mod, PyObject *meta, PyObject *args, PyObject *kwargs,
+    PyObject *annotations, PyObject *globals
+) {
+    if (globals == NULL) return PyObject_Call(meta, args, kwargs);
+
+    PyObject *state = PyThreadState_GetDict();
+    if (state == NULL) return PyErr_NoMemory();
+    PyObject *key = mod->defstruct_context_key;
+    PyObject *previous = NULL, *out = NULL;
+    PyObject *ctx = PyTuple_Pack(
+        6, meta, PyTuple_GET_ITEM(args, 0), PyTuple_GET_ITEM(args, 1),
+        PyTuple_GET_ITEM(args, 2), annotations, globals
+    );
+    if (ctx == NULL) return NULL;
+    if (PyDict_GetItemRef(state, key, &previous) < 0) goto done;
+    if (PyDict_SetItem(state, key, ctx) < 0) goto done;
+
+    PyObject *exc_type = NULL, *exc = NULL, *tb = NULL;
+    out = PyObject_Call(meta, args, kwargs);
+    if (out == NULL) PyErr_Fetch(&exc_type, &exc, &tb);
+    int status = previous == NULL ? PyDict_DelItem(state, key)
+                                  : PyDict_SetItem(state, key, previous);
+    if (exc_type != NULL) PyErr_Restore(exc_type, exc, tb);
+    else if (status < 0) Py_CLEAR(out);
+
+done:
+    Py_XDECREF(previous);
+    Py_DECREF(ctx);
+    return out;
+}
 
 PyDoc_STRVAR(msgspec_defstruct__doc__,
 "defstruct(name, fields, *, bases=None, module=None, namespace=None, "
@@ -7242,6 +7273,7 @@ msgspec_defstruct(PyObject *self, PyObject *args, PyObject *kwargs)
     PyObject *name = NULL, *fields = NULL, *bases = NULL, *module = NULL, *namespace = NULL;
     PyObject *new_bases = NULL, *annotations = NULL, *fields_fast = NULL, *out = NULL;
     PyObject *create_args = NULL, *create_kwargs = NULL;
+    PyObject *caller_globals = NULL;
     PyObject *config_kwargs[15] = {NULL};
 
     char *kwlist[] = {
@@ -7290,7 +7322,7 @@ msgspec_defstruct(PyObject *self, PyObject *args, PyObject *kwargs)
         }
         if (PyDict_SetItemString(namespace, "__module__", module) < 0) goto cleanup;
     }
-    else if (structmeta_infer_module(namespace, mod) < 0) {
+    else if (structmeta_infer_module(namespace, &caller_globals) < 0) {
         goto cleanup;
     }
 
@@ -7367,9 +7399,12 @@ msgspec_defstruct(PyObject *self, PyObject *args, PyObject *kwargs)
     create_kwargs = structmeta_config_kwargs(kwargs);
     if (create_kwargs == NULL) goto cleanup;
 
-    out = PyObject_Call((PyObject *)metatype, create_args, create_kwargs);
+    out = defstruct_call_metaclass(
+        mod, (PyObject *)metatype, create_args, create_kwargs, annotations, caller_globals
+    );
 
 cleanup:
+    Py_XDECREF(caller_globals);
     Py_XDECREF(namespace);
     Py_XDECREF(new_bases);
     Py_XDECREF(annotations);
@@ -23401,7 +23436,7 @@ msgspec_clear(PyObject *m)
     Py_CLEAR(st->str___weakref__);
     Py_CLEAR(st->str___dict__);
     Py_CLEAR(st->str___msgspec_cached_hash__);
-    Py_CLEAR(st->str___msgspec_defstruct_globals__);
+    Py_CLEAR(st->defstruct_context_key);
     Py_CLEAR(st->str__value2member_map_);
     Py_CLEAR(st->str___msgspec_cache__);
     Py_CLEAR(st->str__value_);
@@ -23772,13 +23807,15 @@ PyInit__core(void)
     IMPORT_TEMP_MODULE("re");
     SET_REF(re_compile, "compile");
 
+    st->defstruct_context_key = PyObject_CallNoArgs((PyObject *)&PyBaseObject_Type);
+    if (st->defstruct_context_key == NULL) goto error;
+
     /* Initialize cached constant strings */
 #define CACHED_STRING(attr, str) \
     if ((st->attr = PyUnicode_InternFromString(str)) == NULL) goto error
     CACHED_STRING(str___weakref__, "__weakref__");
     CACHED_STRING(str___dict__, "__dict__");
     CACHED_STRING(str___msgspec_cached_hash__, "__msgspec_cached_hash__");
-    CACHED_STRING(str___msgspec_defstruct_globals__, "__msgspec_defstruct_globals__");
     CACHED_STRING(str__value2member_map_, "_value2member_map_");
     CACHED_STRING(str___msgspec_cache__, "__msgspec_cache__");
     CACHED_STRING(str__value_, "_value_");
