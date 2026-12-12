@@ -2661,6 +2661,54 @@ class TestDefStruct:
             assert Ex.__struct_fields__ == ("a",)
             assert Ex.cv == 1
 
+    @pytest.mark.parametrize("spelling", ["ClassVar", "typing.ClassVar"])
+    @pytest.mark.parametrize("module", ["", "module=None"])
+    def test_defstruct_classvar_string_annotation_unregistered_caller_module(
+        self, spelling, module
+    ):
+        name = "test_defstruct_generated_module"
+        assert name not in sys.modules
+        scope = {"__name__": name}
+        exec(
+            "import typing\n"
+            "from typing import ClassVar\n"
+            "from msgspec import defstruct\n"
+            "Test = defstruct(\n"
+            "    'Test',\n"
+            f"    [('x', int), ('cv', '{spelling}[int]', 1)],\n"
+            f"    {module})",
+            scope,
+        )
+        Test = scope["Test"]
+        assert Test.__module__ == name
+        assert Test.__struct_fields__ == ("x",)
+        assert Test.cv == 1
+        assert "__msgspec_defstruct_globals__" not in Test.__dict__
+
+    @pytest.mark.parametrize("spelling", ["ClassVar", "typing.ClassVar"])
+    @pytest.mark.parametrize("module", ["", "module=None"])
+    def test_defstruct_classvar_string_annotation_prefers_caller_globals(
+        self, spelling, module
+    ):
+        with temp_module("") as mod:
+            assert not hasattr(mod, "ClassVar")
+            scope = {"__name__": mod.__name__}
+            exec(
+                "import typing\n"
+                "from typing import ClassVar\n"
+                "from msgspec import defstruct\n"
+                "Test = defstruct(\n"
+                "    'Test',\n"
+                f"    [('x', int), ('cv', '{spelling}[int]', 1)],\n"
+                f"    {module})",
+                scope,
+            )
+            Test = scope["Test"]
+            assert Test.__module__ == mod.__name__
+            assert Test.__struct_fields__ == ("x",)
+            assert Test.cv == 1
+            assert "__msgspec_defstruct_globals__" not in Test.__dict__
+
     def test_defstruct_namespace(self):
         Test = defstruct(
             "Test", ["x", "y"], namespace={"add": lambda self: self.x + self.y}

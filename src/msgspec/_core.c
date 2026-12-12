@@ -494,6 +494,7 @@ typedef struct {
     PyObject *str___weakref__;
     PyObject *str___dict__;
     PyObject *str___msgspec_cached_hash__;
+    PyObject *str___msgspec_defstruct_globals__;
     PyObject *str__value2member_map_;
     PyObject *str___msgspec_cache__;
     PyObject *str__value_;
@@ -5992,6 +5993,19 @@ structmeta_check_namespace(PyObject *namespace) {
  * resolved in, or NULL with an exception set. */
 static PyObject *
 structmeta_get_module_ns(MsgspecState *mod, StructMetaInfo *info) {
+    if (mod != NULL) {
+        PyObject *globals = PyDict_GetItemWithError(
+            info->namespace, mod->str___msgspec_defstruct_globals__
+        );
+        if (globals != NULL) {
+            Py_INCREF(globals);
+            return globals;
+        }
+        else if (PyErr_Occurred()) {
+            return NULL;
+        }
+    }
+
     PyObject *name = PyDict_GetItemString(info->namespace, "__module__");
     if (name == NULL) {
         // `defstruct(..., module=None)` does not fill `module` just yet.
@@ -6889,6 +6903,18 @@ StructMeta_new_inner(
     /* Collect new fields and defaults */
     if (structmeta_collect_fields(&info, mod, arg_kw_only) < 0) goto cleanup;
 
+    if (mod != NULL) {
+        int contains = PyDict_Contains(
+            info.namespace, mod->str___msgspec_defstruct_globals__
+        );
+        if (contains < 0) goto cleanup;
+        if (
+            contains == 1 &&
+            PyDict_DelItem(info.namespace, mod->str___msgspec_defstruct_globals__) < 0
+        )
+            goto cleanup;
+    }
+
     /* Construct fields and defaults */
     if (structmeta_construct_fields(&info, mod) < 0) goto cleanup;
 
@@ -7107,14 +7133,17 @@ error:
 }
 
 
-/* Set `namespace["__module__"]` from the calling frame's globals, if not
+/* Fill an omitted `__module__` from the calling frame's globals, if not
  * already present. This mirrors the inference `type.__new__` performs, but
  * must happen before calling the metaclass: if the metaclass defines
  * `__new__` in Python, `type.__new__` would otherwise see that frame and
- * infer the metaclass's module rather than the caller's. Returns 0 on
- * success, -1 with an exception set on error. */
+ * infer the metaclass's module rather than the caller's.
+ *
+ * The calling frame's globals are also recorded in the namespace for string
+ * annotation resolution, then removed before the type is created.
+ * Returns 0 on success, -1 with an exception set on error. */
 static int
-structmeta_infer_module(PyObject *namespace) {
+structmeta_infer_module(PyObject *namespace, MsgspecState *mod) {
     PyObject *module_key = NULL, *name_key = NULL, *globals, *module;
     int contains, status = -1;
 
@@ -7139,6 +7168,10 @@ structmeta_infer_module(PyObject *namespace) {
         status = PyErr_Occurred() ? -1 : 0;
         goto done;
     }
+    if (mod != NULL && PyDict_SetItem(
+            namespace, mod->str___msgspec_defstruct_globals__, globals
+        ) < 0)
+        goto done;
     /* Hold a strong reference to the borrowed `__name__` while inserting */
     Py_INCREF(module);
     status = PyDict_SetItem(namespace, module_key, module);
@@ -7254,7 +7287,7 @@ msgspec_defstruct(PyObject *self, PyObject *args, PyObject *kwargs)
         }
         if (PyDict_SetItemString(namespace, "__module__", module) < 0) goto cleanup;
     }
-    else if (structmeta_infer_module(namespace) < 0) {
+    else if (structmeta_infer_module(namespace, mod) < 0) {
         goto cleanup;
     }
 
@@ -23262,6 +23295,7 @@ msgspec_clear(PyObject *m)
     Py_CLEAR(st->str___weakref__);
     Py_CLEAR(st->str___dict__);
     Py_CLEAR(st->str___msgspec_cached_hash__);
+    Py_CLEAR(st->str___msgspec_defstruct_globals__);
     Py_CLEAR(st->str__value2member_map_);
     Py_CLEAR(st->str___msgspec_cache__);
     Py_CLEAR(st->str__value_);
@@ -23633,6 +23667,7 @@ PyInit__core(void)
     CACHED_STRING(str___weakref__, "__weakref__");
     CACHED_STRING(str___dict__, "__dict__");
     CACHED_STRING(str___msgspec_cached_hash__, "__msgspec_cached_hash__");
+    CACHED_STRING(str___msgspec_defstruct_globals__, "__msgspec_defstruct_globals__");
     CACHED_STRING(str__value2member_map_, "_value2member_map_");
     CACHED_STRING(str___msgspec_cache__, "__msgspec_cache__");
     CACHED_STRING(str__value_, "_value_");
