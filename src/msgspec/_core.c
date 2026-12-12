@@ -6001,21 +6001,21 @@ structmeta_get_module_ns(MsgspecState *mod, StructMetaInfo *info) {
     PyObject *state = PyThreadState_GetDict();
     if (state != NULL && mod != NULL) {
         PyObject *ctx = NULL;
-        int found = PyDict_GetItemRef(state, mod->defstruct_context_key, &ctx);
-        if (found < 0) return NULL;
-        if (found) {
-            PyObject *meta, *name, *bases, *ns, *annotations, *globals;
+        if (PyDict_GetItemRef(state, mod->defstruct_context_key, &ctx) < 0) return NULL;
+        if (ctx == Py_None) Py_CLEAR(ctx);
+        if (ctx != NULL) {
+            PyObject *meta, *name, *bases, *ns, *module, *globals;
             if (!PyArg_UnpackTuple(ctx, "defstruct", 6, 6, &meta, &name, &bases,
-                                   &ns, &annotations, &globals)) {
+                                   &ns, &module, &globals)) {
                 Py_DECREF(ctx);
                 return NULL;
             }
-            /* A metaclass may forward a shallow copy. An unrelated nested
-             * class may reuse the annotations, so check the other arguments. */
+            /* A metaclass may copy both dictionaries. Match the forwarded
+             * class arguments and inferred module instead of the annotations. */
             bool matches = ns == info->original_namespace ||
                 (meta == (PyObject *)info->metatype && name == info->name &&
                  bases == info->bases &&
-                 annotations == PyDict_GetItemString(info->namespace, "__annotations__"));
+                 module == PyDict_GetItemString(info->namespace, "__module__"));
             if (matches) Py_INCREF(globals);
             Py_DECREF(ctx);
             if (matches) return globals;
@@ -7147,11 +7147,13 @@ error:
  * `__new__` in Python, `type.__new__` would otherwise see that frame and
  * infer the metaclass's module rather than the caller's.
  *
- * On successful inference, also return a new reference to the caller globals
- * for resolving string annotations during the metaclass call. */
+ * On successful inference, return new references to the module name and
+ * caller globals for resolving string annotations during the metaclass call. */
 static int
-structmeta_infer_module(PyObject *namespace, PyObject **caller_globals) {
-    PyObject *module_key = NULL, *name_key = NULL, *globals, *module = NULL;
+structmeta_infer_module(
+    PyObject *namespace, PyObject **module, PyObject **caller_globals
+) {
+    PyObject *module_key = NULL, *name_key = NULL, *globals;
     int contains, status = -1;
 
     module_key = PyUnicode_InternFromString("__module__");
@@ -7170,13 +7172,12 @@ structmeta_infer_module(PyObject *namespace, PyObject **caller_globals) {
     }
     name_key = PyUnicode_InternFromString("__name__");
     if (name_key == NULL) goto done;
-    status = PyDict_GetItemRef(globals, name_key, &module);
+    status = PyDict_GetItemRef(globals, name_key, module);
     if (status <= 0) goto done;
-    status = PyDict_SetItem(namespace, module_key, module);
+    status = PyDict_SetItem(namespace, module_key, *module);
     if (status == 0) *caller_globals = Py_NewRef(globals);
 
 done:
-    Py_XDECREF(module);
     Py_XDECREF(module_key);
     Py_XDECREF(name_key);
     return status;
@@ -7188,21 +7189,28 @@ done:
 static PyObject *
 defstruct_call_metaclass(
     MsgspecState *mod, PyObject *meta, PyObject *args, PyObject *kwargs,
-    PyObject *annotations, PyObject *globals
+    PyObject *module, PyObject *globals
 ) {
-    if (globals == NULL) return PyObject_Call(meta, args, kwargs);
-
     PyObject *state = PyThreadState_GetDict();
-    if (state == NULL) return PyErr_NoMemory();
+    if (state == NULL) {
+        if (globals == NULL) return PyObject_Call(meta, args, kwargs);
+        return PyErr_NoMemory();
+    }
     PyObject *key = mod->defstruct_context_key;
-    PyObject *previous = NULL, *out = NULL;
-    PyObject *ctx = PyTuple_Pack(
-        6, meta, PyTuple_GET_ITEM(args, 0), PyTuple_GET_ITEM(args, 1),
-        PyTuple_GET_ITEM(args, 2), annotations, globals
-    );
-    if (ctx == NULL) return NULL;
-    if (PyDict_GetItemRef(state, key, &previous) < 0) goto done;
-    if (PyDict_SetItem(state, key, ctx) < 0) goto done;
+    PyObject *previous = NULL, *ctx, *out = NULL;
+    if (PyDict_GetItemRef(state, key, &previous) < 0) return NULL;
+    if (globals == NULL) {
+        /* Mask the outer context without removing its dictionary entry. */
+        if (previous == NULL) return PyObject_Call(meta, args, kwargs);
+        ctx = Py_NewRef(Py_None);
+    }
+    else {
+        ctx = PyTuple_Pack(
+            6, meta, PyTuple_GET_ITEM(args, 0), PyTuple_GET_ITEM(args, 1),
+            PyTuple_GET_ITEM(args, 2), module, globals
+        );
+    }
+    if (ctx == NULL || PyDict_SetItem(state, key, ctx) < 0) goto done;
 
     PyObject *exc_type = NULL, *exc = NULL, *tb = NULL;
     out = PyObject_Call(meta, args, kwargs);
@@ -7214,7 +7222,7 @@ defstruct_call_metaclass(
 
 done:
     Py_XDECREF(previous);
-    Py_DECREF(ctx);
+    Py_XDECREF(ctx);
     return out;
 }
 
@@ -7273,7 +7281,7 @@ msgspec_defstruct(PyObject *self, PyObject *args, PyObject *kwargs)
     PyObject *name = NULL, *fields = NULL, *bases = NULL, *module = NULL, *namespace = NULL;
     PyObject *new_bases = NULL, *annotations = NULL, *fields_fast = NULL, *out = NULL;
     PyObject *create_args = NULL, *create_kwargs = NULL;
-    PyObject *caller_globals = NULL;
+    PyObject *inferred_module = NULL, *caller_globals = NULL;
     PyObject *config_kwargs[15] = {NULL};
 
     char *kwlist[] = {
@@ -7322,7 +7330,7 @@ msgspec_defstruct(PyObject *self, PyObject *args, PyObject *kwargs)
         }
         if (PyDict_SetItemString(namespace, "__module__", module) < 0) goto cleanup;
     }
-    else if (structmeta_infer_module(namespace, &caller_globals) < 0) {
+    else if (structmeta_infer_module(namespace, &inferred_module, &caller_globals) < 0) {
         goto cleanup;
     }
 
@@ -7400,10 +7408,11 @@ msgspec_defstruct(PyObject *self, PyObject *args, PyObject *kwargs)
     if (create_kwargs == NULL) goto cleanup;
 
     out = defstruct_call_metaclass(
-        mod, (PyObject *)metatype, create_args, create_kwargs, annotations, caller_globals
+        mod, (PyObject *)metatype, create_args, create_kwargs, inferred_module, caller_globals
     );
 
 cleanup:
+    Py_XDECREF(inferred_module);
     Py_XDECREF(caller_globals);
     Py_XDECREF(namespace);
     Py_XDECREF(new_bases);

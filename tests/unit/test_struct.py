@@ -2786,7 +2786,8 @@ class TestDefStruct:
 
         assert Static.__msgspec_defstruct_globals__ == 2
 
-    def test_defstruct_nested_metaclass_copies_namespace(self):
+    @pytest.mark.parametrize("copy_annotations", [False, True])
+    def test_defstruct_nested_metaclass_copies_namespace(self, copy_annotations):
         class Meta(msgspec.StructMeta):
             def __new__(mcls, name, bases, namespace):
                 if name == "Outer":
@@ -2797,7 +2798,10 @@ class TestDefStruct:
                         defstruct("Rejected", [], bases=bases)
                 elif name == "Rejected":
                     raise ValueError("nested failure")
-                return super().__new__(mcls, name, bases, namespace.copy())
+                namespace = namespace.copy()
+                if copy_annotations and name == "Outer":
+                    namespace["__annotations__"] = namespace["__annotations__"].copy()
+                return super().__new__(mcls, name, bases, namespace)
 
         class Base(Struct, metaclass=Meta):
             pass
@@ -2810,6 +2814,33 @@ class TestDefStruct:
         )
         assert scope["Outer"].__struct_fields__ == ()
         assert scope["Outer"].cv == 1
+
+    def test_defstruct_nested_explicit_module(self):
+        class Meta(msgspec.StructMeta):
+            def __new__(mcls, name, bases, namespace):
+                if namespace.get("cv") == 1:
+                    inner = defstruct(
+                        name,
+                        [("cv", "ClassVar[int]", 2)],
+                        bases=bases,
+                        module=namespace["__module__"],
+                    )
+                    assert inner.__struct_fields__ == ("cv",)
+                    namespace = namespace.copy()
+                    namespace["__annotations__"] = namespace["__annotations__"].copy()
+                return super().__new__(mcls, name, bases, namespace)
+
+        class Base(Struct, metaclass=Meta):
+            pass
+
+        with temp_module("") as mod:
+            scope = {"__name__": mod.__name__, "Base": Base, "defstruct": defstruct}
+            exec(
+                "from typing import ClassVar\n"
+                "T = defstruct('T', [('cv', 'ClassVar[int]', 1)], bases=(Base,))",
+                scope,
+            )
+            assert scope["T"].__struct_fields__ == ()
 
     def test_defstruct_namespace(self):
         Test = defstruct(
