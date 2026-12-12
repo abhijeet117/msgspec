@@ -527,6 +527,8 @@ typedef struct {
     PyObject *UUIDType;
     PyObject *uuid_safeuuid_unknown;
     PyObject *DecimalType;
+    PyObject *decimal_getcontext;
+    PyObject *decimal_zero_copy_negate;
     PyObject *typing_union;
     PyObject *typing_any;
     PyObject *typing_literal;
@@ -6976,6 +6978,7 @@ StructMeta_new_inner(
     /* Cache access to __post_init__ (if defined). */
     cls->post_init = PyObject_GetAttr((PyObject *)cls, mod->str___post_init__);
     if (cls->post_init == NULL) {
+        if (!PyErr_ExceptionMatches(PyExc_AttributeError)) goto cleanup;
         PyErr_Clear();
     }
 
@@ -8513,10 +8516,10 @@ Struct_replace(
         }
     }
 
-    if (Struct_post_init(struct_type, out) < 0) goto error;
-
     if (is_gc && should_untrack && MS_IS_TRACKED(out))
         PyObject_GC_UnTrack(out);
+    if (Struct_post_init(struct_type, out) < 0) goto error;
+
     return out;
 
 error:
@@ -8784,6 +8787,14 @@ struct_force_setattr(PyObject *self, PyObject *const *args, Py_ssize_t nargs)
     if (PyObject_GenericSetAttr(obj, name, value) < 0) {
         return NULL;
     }
+    /* Same as `Struct_setattro_default`: a struct holding only scalars may be
+     * untracked, so start tracking it once it holds a container. */
+    if (
+        MS_OBJECT_IS_GC(obj) &&
+        !MS_IS_TRACKED(obj) &&
+        MS_MAYBE_TRACKED(value)
+    )
+        PyObject_GC_Track(obj);
     Py_RETURN_NONE;
 }
 
@@ -12366,6 +12377,87 @@ ms_decode_decimal(
     return out;
 }
 
+/* Set up the fast path only for the native Decimal already imported by decimal. */
+static int
+ms_init_decimal_neg_zero(MsgspecState *st) {
+    PyObject *name = PyUnicode_FromString("_decimal");
+    if (name == NULL) return -1;
+    PyObject *backend = PyImport_GetModule(name);
+    Py_DECREF(name);
+    if (backend == NULL) return PyErr_Occurred() ? -1 : 0;
+
+    int status = 0;
+    PyObject *decimal = NULL, *getcontext = NULL, *context_type = NULL;
+    if (!PyModule_Check(backend) || PyModule_GetDef(backend) == NULL) goto done;
+    decimal = PyObject_GetAttrString(backend, "Decimal");
+    if (decimal == NULL) goto missing;
+    if (
+        decimal != st->DecimalType || !PyType_Check(decimal) ||
+        !PyType_HasFeature((PyTypeObject *)decimal, Py_TPFLAGS_IMMUTABLETYPE) ||
+        strcmp(((PyTypeObject *)decimal)->tp_name, "decimal.Decimal") != 0
+    ) goto done;
+
+    getcontext = PyObject_GetAttrString(backend, "getcontext");
+    if (getcontext == NULL) goto missing;
+    if (
+        !PyCFunction_Check(getcontext) || PyCFunction_GetSelf(getcontext) != backend ||
+        PyCFunction_GetFlags(getcontext) != METH_NOARGS
+    ) goto done;
+
+    context_type = PyObject_GetAttrString(backend, "Context");
+    if (context_type == NULL) goto missing;
+    if (
+        !PyType_Check(context_type) ||
+        !PyType_HasFeature((PyTypeObject *)context_type, Py_TPFLAGS_IMMUTABLETYPE) ||
+        strcmp(((PyTypeObject *)context_type)->tp_name, "decimal.Context") != 0
+    ) goto done;
+
+    /* Use a temporary context so importing msgspec leaves the current one alone. */
+    PyObject *context = PyObject_CallNoArgs(context_type);
+    if (context == NULL) goto error;
+    PyObject *zero = PyObject_CallFunction(decimal, "iO", 0, context);
+    Py_DECREF(context);
+    if (zero == NULL) goto error;
+    st->decimal_zero_copy_negate = PyObject_GetAttrString(zero, "copy_negate");
+    Py_DECREF(zero);
+    if (st->decimal_zero_copy_negate == NULL) goto error;
+    st->decimal_getcontext = Py_NewRef(getcontext);
+    goto done;
+
+missing:
+    if (PyErr_ExceptionMatches(PyExc_AttributeError)) {
+        PyErr_Clear();
+        goto done;
+    }
+error:
+    status = -1;
+done:
+    Py_XDECREF(context_type);
+    Py_XDECREF(getcontext);
+    Py_XDECREF(decimal);
+    Py_DECREF(backend);
+    return status;
+}
+
+static MS_NOINLINE PyObject *
+ms_decode_decimal_neg_zero(PathNode *path) {
+    MsgspecState *mod = msgspec_get_global_state();
+    if (mod->decimal_zero_copy_negate == NULL) {
+        return ms_decode_decimal("-0", 2, true, path, mod);
+    }
+
+    /* Match the native Decimal constructor's context lookup. */
+    PyObject *out = PyObject_CallNoArgs(mod->decimal_getcontext);
+    if (out != NULL) {
+        Py_DECREF(out);
+        out = PyObject_CallNoArgs(mod->decimal_zero_copy_negate);
+    }
+    if (out == NULL) {
+        ms_error_with_path("Invalid decimal string%U", path);
+    }
+    return out;
+}
+
 static PyObject *
 ms_decode_decimal_from_int64(int64_t x, PathNode *path) {
     PyObject *temp = PyLong_FromLongLong(x);
@@ -12914,6 +13006,20 @@ end_parsing:
             }
         }
         else {
+            if (
+                MS_UNLIKELY(
+                    is_negative && mantissa == 0 &&
+                    !(type->types & (MS_TYPE_ANY | MS_TYPE_INT | MS_TYPE_INTENUM | MS_TYPE_INTLITERAL)) &&
+                    (type->types & (MS_TYPE_FLOAT | MS_TYPE_DECIMAL))
+                )
+            ) {
+                /* An integer token "-0" decoded as float/Decimal must keep
+                 * its sign, like "-0.0" does (int64 negation loses it). */
+                if (type->types & MS_TYPE_FLOAT) {
+                    return ms_decode_float(-0.0, type, path);
+                }
+                return ms_decode_decimal_neg_zero(path);
+            }
             if (is_negative) {
                 return ms_post_decode_int64(
                     -1 * (int64_t)(mantissa), type, path, strict, from_str
@@ -16606,10 +16712,10 @@ mpack_decode_struct_array_inner(
             }
         }
     }
-    if (Struct_decode_post_init(st_type, res, path) < 0) goto error;
-    Py_LeaveRecursiveCall();
     if (is_gc && should_untrack && MS_IS_TRACKED(res))
         PyObject_GC_UnTrack(res);
+    if (Struct_decode_post_init(st_type, res, path) < 0) goto error;
+    Py_LeaveRecursiveCall();
     return res;
 error:
     Py_LeaveRecursiveCall();
@@ -18921,10 +19027,10 @@ json_decode_struct_array_inner(
             should_untrack = !MS_MAYBE_TRACKED(item);
         }
     }
-    if (Struct_decode_post_init(st_type, out, path) < 0) goto error;
-    Py_LeaveRecursiveCall();
     if (is_gc && should_untrack && MS_IS_TRACKED(out))
         PyObject_GC_UnTrack(out);
+    if (Struct_decode_post_init(st_type, out, path) < 0) goto error;
+    Py_LeaveRecursiveCall();
     return out;
 error:
     Py_LeaveRecursiveCall();
@@ -22171,10 +22277,10 @@ convert_seq_to_struct_array_inner(
             goto error;
         }
     }
-    if (Struct_decode_post_init(st_type, out, path) < 0) goto error;
-    Py_LeaveRecursiveCall();
     if (is_gc && should_untrack && MS_IS_TRACKED(out))
         PyObject_GC_UnTrack(out);
+    if (Struct_decode_post_init(st_type, out, path) < 0) goto error;
+    Py_LeaveRecursiveCall();
     return out;
 error:
     Py_LeaveRecursiveCall();
@@ -22692,11 +22798,11 @@ convert_object_to_struct(
         }
     }
 
+    if (is_gc && should_untrack && MS_IS_TRACKED(out))
+        PyObject_GC_UnTrack(out);
     if (Struct_decode_post_init(struct_type, out, path) < 0) goto error;
 
     Py_LeaveRecursiveCall();
-    if (is_gc && should_untrack && MS_IS_TRACKED(out))
-        PyObject_GC_UnTrack(out);
     return out;
 
 error:
@@ -23328,6 +23434,8 @@ msgspec_clear(PyObject *m)
     Py_CLEAR(st->UUIDType);
     Py_CLEAR(st->uuid_safeuuid_unknown);
     Py_CLEAR(st->DecimalType);
+    Py_CLEAR(st->decimal_getcontext);
+    Py_CLEAR(st->decimal_zero_copy_negate);
     Py_CLEAR(st->typing_union);
     Py_CLEAR(st->typing_any);
     Py_CLEAR(st->typing_literal);
@@ -23427,6 +23535,8 @@ msgspec_traverse(PyObject *m, visitproc visit, void *arg)
     Py_VISIT(st->UUIDType);
     Py_VISIT(st->uuid_safeuuid_unknown);
     Py_VISIT(st->DecimalType);
+    Py_VISIT(st->decimal_getcontext);
+    Py_VISIT(st->decimal_zero_copy_negate);
     Py_VISIT(st->astimezone);
     Py_VISIT(st->re_compile);
     return 0;
@@ -23656,6 +23766,7 @@ PyInit__core(void)
     /* decimal module imports */
     IMPORT_TEMP_MODULE("decimal");
     SET_REF(DecimalType, "Decimal");
+    if (ms_init_decimal_neg_zero(st) < 0) goto error;
 
     /* Get the re.compile function */
     IMPORT_TEMP_MODULE("re");
