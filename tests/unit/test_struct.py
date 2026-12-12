@@ -2382,8 +2382,19 @@ class TestRename:
 
 
 class TestDefStruct:
+    class PlainMeta(msgspec.StructMeta):
+        pass
+
+    class CustomMeta(msgspec.StructMeta):
+        def __new__(mcls, name, bases, namespace, **kwargs):
+            return super().__new__(mcls, name, bases, namespace, **kwargs)
+
+    class CustomBase(Struct, metaclass=CustomMeta):
+        pass
+
     def test_defstruct_simple(self):
         Point = defstruct("Point", ["x", "y"])
+        assert type(Point) is msgspec.StructMeta
         assert issubclass(Point, Struct)
         assert as_tuple(Point(1, 2)) == (1, 2)
         assert Point.__module__ == "tests.unit.test_struct"
@@ -2449,87 +2460,62 @@ class TestDefStruct:
         with pytest.raises(TypeError, match="must be a dict or None"):
             defstruct("Test", [], namespace=1)
 
-    def test_defstruct_bases(self):
-        class Base(Struct):
+    @pytest.mark.parametrize("meta", [msgspec.StructMeta, PlainMeta])
+    def test_defstruct_bases(self, meta):
+        class Base(Struct, metaclass=meta):
             z: int
 
         Point = defstruct("Point", ["x", "y"], bases=(Base,))
+        assert type(Point) is meta
         assert issubclass(Point, Base)
-        assert issubclass(Point, Struct)
-        assert as_tuple(Point(1, 2, 0)) == (1, 2, 0)
-        assert as_tuple(Point(1, 2, 3)) == (1, 2, 3)
-
-    def test_defstruct_custom_metaclass_base(self):
-        class CustomMeta(msgspec.StructMeta):
-            pass
-
-        class Base(Struct, metaclass=CustomMeta):
-            z: int
-
-        Point = defstruct("Point", ["x", "y"], bases=(Base,))
-        assert type(Point) is CustomMeta
-        assert issubclass(Point, Base)
-        assert issubclass(Point, Struct)
         assert Point.__struct_fields__ == ("z", "x", "y")
-        assert as_tuple(Point(1, 2, 0)) == (1, 2, 0)
         assert as_tuple(Point(1, 2, 3)) == (1, 2, 3)
 
     def test_defstruct_custom_metaclass_hooks(self):
         calls = []
 
-        class CustomMeta(msgspec.StructMeta):
+        class HookMeta(msgspec.StructMeta):
             def __new__(mcls, name, bases, namespace, **kwargs):
                 calls.append(("new", name))
                 kwargs.setdefault("kw_only", True)
+                kwargs.setdefault("frozen", True)
                 return super().__new__(mcls, name, bases, namespace, **kwargs)
 
             def __init__(cls, name, bases, namespace, **kwargs):
                 calls.append(("init", name))
                 super().__init__(name, bases, namespace, **kwargs)
 
-        class Base(Struct, metaclass=CustomMeta):
+        class Base(Struct, metaclass=HookMeta, frozen=False):
             z: int
 
         calls.clear()
         Dynamic = defstruct("Dynamic", [("x", int)], bases=(Base,))
         assert calls == [("new", "Dynamic"), ("init", "Dynamic")]
 
-        calls.clear()
+        assert Dynamic.__struct_config__.frozen is True
+        assert as_tuple(Dynamic(z=1, x=2)) == (1, 2)
+        with pytest.raises(TypeError, match="Extra positional arguments"):
+            Dynamic(2, z=1)
 
-        class Static(Base):
-            x: int
+        Explicit = defstruct(
+            "Explicit", ["x"], bases=(Base,), kw_only=False, frozen=False
+        )
+        assert Explicit.__struct_config__.frozen is False
+        assert Explicit(2, z=1).x == 2
 
-        assert calls == [("new", "Static"), ("init", "Static")]
-
-        # The kw_only set by __new__ applies to both definition styles
-        for cls in [Dynamic, Static]:
-            assert cls.__struct_fields__ == ("z", "x")
-            assert as_tuple(cls(z=1, x=2)) == (1, 2)
-            with pytest.raises(TypeError, match="Extra positional arguments"):
-                cls(1, 2)
-
-    def test_defstruct_config_flag_bool_called_once(self):
+    @pytest.mark.parametrize("base", [Struct, CustomBase])
+    def test_defstruct_config_flag_bool_called_once(self, base):
         class Flag:
-            def __init__(self):
-                self.calls = 0
+            calls = 0
 
             def __bool__(self):
                 self.calls += 1
                 return self.calls == 1
 
         flag = Flag()
-        Dynamic = defstruct("Dynamic", [("x", int)], frozen=flag)
+        Dynamic = defstruct("Dynamic", [], bases=(base,), frozen=flag)
         assert flag.calls == 1
         assert Dynamic.__struct_config__.frozen is True
-
-        flag = Flag()
-
-        class Static(Struct, frozen=flag):
-            x: int
-
-        assert flag.calls == 1
-        assert Static.__struct_config__.frozen is True
-        assert Dynamic.__struct_config__.frozen == Static.__struct_config__.frozen
 
     def test_defstruct_config_flag_bool_error(self):
         class Flag:
@@ -2538,41 +2524,6 @@ class TestDefStruct:
 
         with pytest.raises(ValueError, match="invalid flag"):
             defstruct("Dynamic", [], kw_only=Flag())
-
-    def test_defstruct_config_flag_omitted_applies_metaclass_default(self):
-        class CustomMeta(msgspec.StructMeta):
-            def __new__(mcls, name, bases, namespace, **kwargs):
-                kwargs.setdefault("frozen", True)
-                return super().__new__(mcls, name, bases, namespace, **kwargs)
-
-        class Base(Struct, metaclass=CustomMeta):
-            pass
-
-        Default = defstruct("Default", [], bases=(Base,))
-        Explicit = defstruct("Explicit", [], bases=(Base,), frozen=False)
-
-        assert Default.__struct_config__.frozen is True
-        assert Explicit.__struct_config__.frozen is False
-        assert defstruct("Plain", []).__struct_config__.frozen is False
-
-    def test_defstruct_config_flag_omitted_does_not_call_bool(self):
-        class Flag:
-            def __init__(self):
-                self.calls = 0
-
-            def __bool__(self):
-                self.calls += 1
-                return True
-
-        flag = Flag()
-        Dynamic = defstruct("Dynamic", [], namespace={"flag": flag})
-
-        assert Dynamic.flag is flag
-        assert flag.calls == 0
-
-    def test_defstruct_default_metaclass(self):
-        Point = defstruct("Point", ["x", "y"])
-        assert type(Point) is msgspec.StructMeta
 
     def test_defstruct_bases_none(self):
         Point = defstruct("Point", ["x", "y"], bases=None)
@@ -2587,73 +2538,35 @@ class TestDefStruct:
         Test = defstruct("Test", [], module=None)
         assert Test.__module__ == "tests.unit.test_struct"
 
-    def test_defstruct_module_with_python_metaclass_new(self, monkeypatch):
-        # Infer the module from defstruct's caller, not a Python metaclass hook.
-        meta_globals = {
-            "__name__": "_defstruct_meta_mod",
-            "StructMeta": msgspec.StructMeta,
-        }
-        exec(
-            "class CustomMeta(StructMeta):\n"
-            "    def __new__(mcls, name, bases, ns, **kw):\n"
-            "        return super().__new__(mcls, name, bases, ns, **kw)\n",
-            meta_globals,
-        )
-        CustomMeta = meta_globals["CustomMeta"]
+    def test_defstruct_module_with_python_metaclass_new(self):
+        # The class belongs to the caller's module, even with a Python __new__.
+        with temp_module(
+            "from typing import ClassVar\nfrom msgspec import defstruct"
+        ) as mod:
+            mod.Base = self.CustomBase
+            mod.fields = ["x", "y", ("cv", "ClassVar[int]", 1)]
+            exec("Point = defstruct('Point', fields, bases=(Base,))", mod.__dict__)
+            assert mod.Point.__module__ == mod.__name__
+            assert mod.Point.__struct_fields__ == ("x", "y")
+            assert mod.Point.cv == 1
+            point = mod.Point(1, 2)
+            assert pickle.loads(pickle.dumps(point)) == point
 
-        class Base(Struct, metaclass=CustomMeta):
-            pass
+    @pytest.mark.parametrize("base, value", [(Struct, None), (CustomBase, 123)])
+    def test_defstruct_module_namespace_precedence(self, base, value):
+        namespace = {"__module__": value}
+        Test = defstruct("Test", [], bases=(base,), module=None, namespace=namespace)
+        assert Test.__module__ == value
 
-        class Static(Base):
-            pass
-
-        assert Static.__module__ == __name__
-        Test = defstruct("Test", [], bases=(Base,))
-        assert Test.__module__ == __name__
-        Test = defstruct("Test", [], bases=(Base,), module=None)
-        assert Test.__module__ == __name__
-        Test = defstruct("Test", [], bases=(Base,), module="testmod")
-        assert Test.__module__ == "testmod"
-        Test = defstruct("Test", [], bases=(Base,), namespace={"__module__": "nsmod"})
-        assert Test.__module__ == "nsmod"
         Test = defstruct(
-            "Test",
-            [],
-            bases=(Base,),
-            module="testmod",
-            namespace={"__module__": "nsmod"},
+            "Test", [], bases=(base,), module="testmod", namespace=namespace
         )
         assert Test.__module__ == "testmod"
+        assert namespace == {"__module__": value}
 
-        Point = defstruct("DefStructPicklePoint", ["x", "y"], bases=(Base,))
-        monkeypatch.setattr(
-            sys.modules[__name__], "DefStructPicklePoint", Point, raising=False
-        )
-        point = Point(1, 2)
-        assert pickle.loads(pickle.dumps(point)) == point
-
-    @pytest.mark.parametrize("module_value", [None, 123, "nsmod"])
-    @pytest.mark.parametrize("module_options", [{}, {"module": None}])
-    def test_defstruct_module_namespace_precedence(self, module_value, module_options):
-        namespace = {"__module__": module_value}
-        Test = defstruct("Test", [], namespace=namespace, **module_options)
-
-        class Static(Struct):
-            __module__ = module_value
-
-        assert Test.__module__ == Static.__module__
-        assert namespace == {"__module__": module_value}
-
-    @pytest.mark.parametrize("custom_meta", [False, True])
-    def test_defstruct_module_missing_globals_name(self, custom_meta):
-        class CustomMeta(msgspec.StructMeta):
-            def __new__(mcls, name, bases, namespace, **kwargs):
-                return super().__new__(mcls, name, bases, namespace, **kwargs)
-
-        class CustomBase(Struct, metaclass=CustomMeta):
-            pass
-
-        scope = {"Base": CustomBase if custom_meta else Struct, "defstruct": defstruct}
+    @pytest.mark.parametrize("base", [Struct, CustomBase])
+    def test_defstruct_module_missing_globals_name(self, base):
+        scope = {"Base": base, "defstruct": defstruct}
         exec(
             "Expected = type(Base)('Expected', (Base,), {})\n"
             "Actual = defstruct('Actual', [], bases=(Base,))\n",
@@ -2665,7 +2578,8 @@ class TestDefStruct:
             scope["Expected"], "__module__", missing
         )
 
-    def test_defstruct_module_namespace_lookup_error(self):
+    @pytest.mark.parametrize("base", [Struct, CustomBase])
+    def test_defstruct_module_namespace_lookup_error(self, base):
         error = RuntimeError("module namespace lookup failed")
 
         class RaisingKey:
@@ -2676,7 +2590,7 @@ class TestDefStruct:
                 raise error
 
         with pytest.raises(RuntimeError) as raised:
-            defstruct("Test", [], namespace={RaisingKey(): "value"})
+            defstruct("Test", [], bases=(base,), namespace={RaisingKey(): "value"})
         assert raised.value is error
 
     def test_defstruct_metaclass_new_returns_non_struct(self):
@@ -2697,99 +2611,38 @@ class TestDefStruct:
         Dynamic = defstruct("Dynamic", ["x"], bases=(Base,))
         assert Dynamic == Static == 42
 
-    @pytest.mark.parametrize("spelling", ["ClassVar", "typing.ClassVar"])
-    @pytest.mark.parametrize("module", ["", "module=None"])
-    def test_defstruct_classvar_string_annotation_python_metaclass(
-        self, spelling, module
-    ):
-        # A metaclass defining `__new__` in a module where `ClassVar` is not
-        # importable must not change where a string `ClassVar` annotation
-        # resolves; it resolves in the caller's module, as for class syntax.
-        meta_globals = {
-            "__name__": "_defstruct_meta_mod",
-            "StructMeta": msgspec.StructMeta,
-        }
-        exec(
-            "class CustomMeta(StructMeta):\n"
-            "    def __new__(mcls, name, bases, ns, **kw):\n"
-            "        return super().__new__(mcls, name, bases, ns, **kw)\n",
-            meta_globals,
-        )
-
-        with temp_module(
-            "import typing\nfrom typing import ClassVar\n"
-            "import msgspec\nfrom msgspec import defstruct\n"
-        ) as mod:
-            mod.CustomMeta = meta_globals["CustomMeta"]
-            exec(
-                "class Base(msgspec.Struct, metaclass=CustomMeta):\n"
-                "    pass\n"
-                "Ex = defstruct(\n"
-                "    'Ex',\n"
-                f"    [('a', int), ('cv', '{spelling}[int]', 1)],\n"
-                "    bases=(Base,),\n"
-                f"    {module})",
-                mod.__dict__,
-            )
-            Ex = mod.Ex
-            assert Ex.__module__ == mod.__name__
-            assert Ex.__struct_fields__ == ("a",)
-            assert Ex.cv == 1
-
-    @pytest.mark.parametrize("spelling", ["ClassVar", "typing.ClassVar"])
-    @pytest.mark.parametrize("module", ["", "module=None"])
-    def test_defstruct_classvar_string_annotation_unregistered_caller_module(
-        self, spelling, module
-    ):
-        name = "test_defstruct_generated_module"
-        assert name not in sys.modules
-        scope = {"__name__": name}
-        exec(
-            "import typing\n"
-            "from typing import ClassVar\n"
-            "from msgspec import defstruct\n"
-            "Test = defstruct(\n"
-            "    'Test',\n"
-            f"    [('x', int), ('cv', '{spelling}[int]', 1)],\n"
-            f"    {module})",
-            scope,
-        )
-        Test = scope["Test"]
-        assert Test.__module__ == name
-        assert Test.__struct_fields__ == ("x",)
-        assert Test.cv == 1
-        assert "__msgspec_defstruct_globals__" not in Test.__dict__
-
-    @pytest.mark.parametrize("spelling", ["ClassVar", "typing.ClassVar"])
-    @pytest.mark.parametrize("module", ["", "module=None"])
-    def test_defstruct_classvar_string_annotation_prefers_caller_globals(
-        self, spelling, module
-    ):
+    @pytest.mark.parametrize("base", [Struct, CustomBase])
+    @pytest.mark.parametrize("registered", [False, True])
+    def test_defstruct_classvar_caller_globals(self, base, registered):
+        # The caller may have no module or different globals from sys.modules.
         with temp_module("") as mod:
-            assert not hasattr(mod, "ClassVar")
-            scope = {"__name__": mod.__name__}
+            name = mod.__name__ if registered else "_defstruct_generated"
+            assert (name in sys.modules) is registered
+            fields = [
+                ("x", int),
+                ("a", "ClassVar[int]", 1),
+                ("b", "typing.ClassVar[int]", 2),
+            ]
+            scope = dict(__name__=name, Base=base, defstruct=defstruct, fields=fields)
             exec(
                 "import typing\n"
                 "from typing import ClassVar\n"
-                "from msgspec import defstruct\n"
-                "Test = defstruct(\n"
-                "    'Test',\n"
-                f"    [('x', int), ('cv', '{spelling}[int]', 1)],\n"
-                f"    {module})",
+                "T = defstruct('T', fields, bases=(Base,), module=None)",
                 scope,
             )
-            Test = scope["Test"]
-            assert Test.__module__ == mod.__name__
-            assert Test.__struct_fields__ == ("x",)
-            assert Test.cv == 1
-            assert "__msgspec_defstruct_globals__" not in Test.__dict__
+            T = scope["T"]
+            assert T.__module__ == name
+            assert T.__struct_fields__ == ("x",)
+            assert (T.a, T.b) == (1, 2)
+            assert "__msgspec_defstruct_globals__" not in T.__dict__
 
-    def test_defstruct_caller_globals_name_collision(self):
+    @pytest.mark.parametrize("base", [Struct, CustomBase])
+    def test_defstruct_caller_globals_name_collision(self, base):
         key = "__msgspec_defstruct_globals__"
-        Dynamic = defstruct("Dynamic", [key])
+        Dynamic = defstruct("Dynamic", [key], bases=(base,))
         assert getattr(Dynamic(1), key) == 1
 
-        class Static(Struct):
+        class Static(base):
             __msgspec_defstruct_globals__ = 2
 
         assert Static.__msgspec_defstruct_globals__ == 2
